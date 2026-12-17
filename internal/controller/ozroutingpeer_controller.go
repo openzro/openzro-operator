@@ -33,6 +33,10 @@ type OZRoutingPeerReconciler struct {
 	ManagementURL      string
 	NamespacedNetworks bool
 	DefaultLabels      map[string]string
+	// APIReader reads straight from the API server. Used to list the
+	// routing peer pods for stale-peer cleanup without starting a
+	// cluster-wide pod informer. Falls back to Client when nil.
+	APIReader client.Reader
 }
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
@@ -114,6 +118,11 @@ func (r *OZRoutingPeerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+
+	// Best effort: a failed cleanup is logged and retried on the next
+	// reconcile, never surfaced as a routing peer failure.
+	logger.Info("OZRoutingPeer: Checking stale peers")
+	_ = r.handleStalePeers(ctx, ozrp, *nbGroup, logger)
 
 	ozrp.Status.Conditions = openzrov1.OZConditionTrue()
 	return ctrl.Result{}, nil

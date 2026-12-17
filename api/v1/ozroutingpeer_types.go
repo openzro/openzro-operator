@@ -31,9 +31,10 @@ type OZRoutingPeerSpec struct {
 	// you accept that peers get cleaned up 10 min after any
 	// disconnect (transient gRPC blips count) — appropriate for
 	// short-lived workloads. For typical long-lived routing peer
-	// pods, leave at false: pod restarts produce stale peer entries
-	// that the operator GC's at OZRoutingPeer delete time, but the
-	// running peer survives transient blips.
+	// pods, leave at false: the running peer survives transient
+	// blips, and the stale peer entries that pod restarts leave
+	// behind are deleted by the operator once their pod is gone and
+	// they have been silent for 10 minutes.
 	// +optional
 	Ephemeral *bool `json:"ephemeral,omitempty"`
 	// ExemptFromAdmission adds this peer's auto-group to the
