@@ -54,6 +54,19 @@ operator:
     # Overrides the image tag whose default is the chart appVersion.
     tag: ""
 
+  # Leader election timings. The leader exits (and the pod restarts)
+  # when a lease renewal takes longer than renewDeadline, so on a
+  # control plane with latency spikes the controller-runtime defaults
+  # (15s/10s/2s) turn every spike into a restart. These defaults
+  # tolerate ~40s of API server unavailability; the price is up to
+  # leaseDuration of failover time if the leader pod dies, which is
+  # irrelevant with a single replica. Must satisfy
+  # retryPeriod < renewDeadline < leaseDuration.
+  leaderElection:
+    leaseDuration: 60s
+    renewDeadline: 40s
+    retryPeriod: 10s
+
   metrics:
     enabled: true
     type: ClusterIP

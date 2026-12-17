@@ -43,6 +43,17 @@ spec:
           - --metrics-bind-address=:{{ .Values.operator.metrics.port}}
           {{- end }}
           - --leader-elect
+          {{- with .Values.operator.leaderElection }}
+          {{- if .leaseDuration }}
+          - --leader-elect-lease-duration={{ .leaseDuration }}
+          {{- end }}
+          {{- if .renewDeadline }}
+          - --leader-elect-renew-deadline={{ .renewDeadline }}
+          {{- end }}
+          {{- if .retryPeriod }}
+          - --leader-elect-retry-period={{ .retryPeriod }}
+          {{- end }}
+          {{- end }}
           - --health-probe-bind-address=:{{ .Values.operator.livenessProbe.port }}
           - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
           - --runtime-namespace=$(POD_NAMESPACE)
