@@ -45,7 +45,7 @@ func TestStalePeers(t *testing.T) {
 
 	got := stalePeers(peers, group, "peer-us-prod-", live, now, 10*time.Minute)
 
-	var ids []string
+	ids := make([]string, 0, len(got))
 	for _, p := range got {
 		ids = append(ids, p.Id)
 	}
