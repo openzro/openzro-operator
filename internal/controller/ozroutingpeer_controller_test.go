@@ -398,6 +398,128 @@ var _ = Describe("OZRoutingPeer Controller", func() {
 						Expect(*ozroutingpeer.Status.RouterID).To(Equal("test"))
 					})
 				})
+				// Regression tests for openzro-operator#53: several
+				// OZRoutingPeers can share one network, so a peer must
+				// only ever touch the router it owns.
+				Describe("Network shared with another routing peer", func() {
+					foreignRouter := func() api.NetworkRouter {
+						return api.NetworkRouter{
+							Id:         "foreign",
+							Enabled:    true,
+							Masquerade: true,
+							Metric:     100,
+							PeerGroups: &[]string{"other-group"},
+						}
+					}
+					var routers []api.NetworkRouter
+					var createdGroups []string
+					BeforeEach(func() {
+						routers = nil
+						createdGroups = nil
+						mux.HandleFunc("/api/networks/test/routers", func(w http.ResponseWriter, r *http.Request) {
+							defer GinkgoRecover()
+							switch r.Method {
+							case http.MethodGet:
+								writeJSONResponse(w, routers)
+							case http.MethodPost:
+								var req api.PostApiNetworksNetworkIdRoutersJSONRequestBody
+								Expect(json.NewDecoder(r.Body).Decode(&req)).To(Succeed())
+								createdGroups = append(createdGroups, *req.PeerGroups...)
+								writeJSONResponse(w, api.NetworkRouter{
+									Id:         "own",
+									Enabled:    req.Enabled,
+									Masquerade: req.Masquerade,
+									Metric:     req.Metric,
+									PeerGroups: req.PeerGroups,
+								})
+							default:
+								Fail("unexpected " + r.Method + " on network routers")
+							}
+						})
+						mux.HandleFunc("/api/networks/test/routers/foreign", func(w http.ResponseWriter, r *http.Request) {
+							defer GinkgoRecover()
+							Fail("must not touch another routing peer's router: " + r.Method)
+						})
+					})
+
+					It("should create its own router instead of adopting another peer's", func() {
+						routers = []api.NetworkRouter{foreignRouter()}
+
+						_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
+							NamespacedName: typeNamespacedName,
+						})
+						Expect(err).NotTo(HaveOccurred())
+						Expect(createdGroups).To(Equal([]string{"test"}))
+
+						Expect(k8sClient.Get(ctx, typeNamespacedName, ozroutingpeer)).To(Succeed())
+						Expect(ozroutingpeer.Status.RouterID).To(Equal(util.Ptr("own")))
+					})
+
+					It("should adopt a router that already routes through its own group", func() {
+						routers = []api.NetworkRouter{foreignRouter(), {
+							Id:         "own",
+							Enabled:    true,
+							Masquerade: true,
+							Metric:     9999,
+							PeerGroups: &[]string{"test"},
+						}}
+
+						_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
+							NamespacedName: typeNamespacedName,
+						})
+						Expect(err).NotTo(HaveOccurred())
+						Expect(createdGroups).To(BeEmpty())
+
+						Expect(k8sClient.Get(ctx, typeNamespacedName, ozroutingpeer)).To(Succeed())
+						Expect(ozroutingpeer.Status.RouterID).To(Equal(util.Ptr("own")))
+					})
+
+					It("should reconcile the router in its status, not the first one listed", func() {
+						ozroutingpeer.Status.RouterID = util.Ptr("own")
+						Expect(k8sClient.Status().Update(ctx, ozroutingpeer)).To(Succeed())
+						routers = []api.NetworkRouter{foreignRouter(), {
+							Id:         "own",
+							Enabled:    false,
+							Masquerade: true,
+							Metric:     9999,
+							PeerGroups: &[]string{"test"},
+						}}
+
+						ownUpdated := false
+						mux.HandleFunc("/api/networks/test/routers/own", func(w http.ResponseWriter, r *http.Request) {
+							defer GinkgoRecover()
+							Expect(r.Method).To(Equal(http.MethodPut))
+							var req api.PutApiNetworksNetworkIdRoutersRouterIdJSONRequestBody
+							Expect(json.NewDecoder(r.Body).Decode(&req)).To(Succeed())
+							Expect(req.Enabled).To(BeTrue())
+							Expect(*req.PeerGroups).To(Equal([]string{"test"}))
+							ownUpdated = true
+							writeJSONResponse(w, api.NetworkRouter{Id: "own", Enabled: true, PeerGroups: req.PeerGroups})
+						})
+
+						_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
+							NamespacedName: typeNamespacedName,
+						})
+						Expect(err).NotTo(HaveOccurred())
+						Expect(ownUpdated).To(BeTrue())
+						Expect(createdGroups).To(BeEmpty())
+					})
+
+					It("should recreate its router when the one in its status is gone", func() {
+						ozroutingpeer.Status.RouterID = util.Ptr("deleted-outside")
+						Expect(k8sClient.Status().Update(ctx, ozroutingpeer)).To(Succeed())
+						routers = []api.NetworkRouter{foreignRouter()}
+
+						_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
+							NamespacedName: typeNamespacedName,
+						})
+						Expect(err).NotTo(HaveOccurred())
+						Expect(createdGroups).To(Equal([]string{"test"}))
+
+						Expect(k8sClient.Get(ctx, typeNamespacedName, ozroutingpeer)).To(Succeed())
+						Expect(ozroutingpeer.Status.RouterID).To(Equal(util.Ptr("own")))
+					})
+				})
 			})
 			When("Network Router exists", func() {
 				BeforeEach(func() {
@@ -1179,3 +1301,11 @@ var _ = Describe("OZRoutingPeer Controller", func() {
 		})
 	})
 })
+
+// writeJSONResponse encodes v as the body of a mocked management API response.
+func writeJSONResponse(w http.ResponseWriter, v any) {
+	bs, err := json.Marshal(v)
+	Expect(err).NotTo(HaveOccurred())
+	_, err = w.Write(bs)
+	Expect(err).NotTo(HaveOccurred())
+}

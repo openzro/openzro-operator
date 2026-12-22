@@ -405,42 +405,29 @@ func (r *OZRoutingPeerReconciler) handleRouter(ctx context.Context, ozrp *openzr
 		return err
 	}
 
-	if ozrp.Status.RouterID == nil || len(routers) == 0 {
-		if len(routers) > 0 {
-			// Router exists but isn't saved to status
-			ozrp.Status.RouterID = &routers[0].Id
-		} else {
-			// Create network router
-			router, err := r.OpenZro.Networks.Routers(*ozrp.Status.NetworkID).Create(ctx, api.NetworkRouterRequest{
-				Enabled:    true,
-				Masquerade: true,
-				Metric:     9999,
-				PeerGroups: &[]string{*nbGroup.Status.GroupID},
-			})
-
-			if err != nil {
-				logger.Error(erropenZroAPI, "error creating network router", "err", err)
-				ozrp.Status.Conditions = openzrov1.OZConditionFalse("APIError", fmt.Sprintf("error creating network router: %v", err))
-				return err
-			}
-
-			ozrp.Status.RouterID = &router.Id
+	groupID := *nbGroup.Status.GroupID
+	router := findOwnRouter(routers, ozrp.Status.RouterID, groupID)
+	if router == nil {
+		// No router of our own: create one. Never adopt another routing
+		// peer's router, the network can be shared (openzro-operator#53).
+		created, err := r.OpenZro.Networks.Routers(*ozrp.Status.NetworkID).Create(ctx, desiredRouter(groupID))
+		if err != nil {
+			logger.Error(erropenZroAPI, "error creating network router", "err", err)
+			ozrp.Status.Conditions = openzrov1.OZConditionFalse("APIError", fmt.Sprintf("error creating network router: %v", err))
+			return err
 		}
-	} else {
-		// Ensure network router settings are correct
-		if !routers[0].Enabled || !routers[0].Masquerade || routers[0].Metric != 9999 || len(*routers[0].PeerGroups) != 1 || (*routers[0].PeerGroups)[0] != *nbGroup.Status.GroupID {
-			_, err = r.OpenZro.Networks.Routers(*ozrp.Status.NetworkID).Update(ctx, routers[0].Id, api.NetworkRouterRequest{
-				Enabled:    true,
-				Masquerade: true,
-				Metric:     9999,
-				PeerGroups: &[]string{*nbGroup.Status.GroupID},
-			})
 
-			if err != nil {
-				logger.Error(erropenZroAPI, "error updating network router", "err", err)
-				ozrp.Status.Conditions = openzrov1.OZConditionFalse("APIError", fmt.Sprintf("error updating network router: %v", err))
-				return err
-			}
+		ozrp.Status.RouterID = &created.Id
+		return nil
+	}
+
+	ozrp.Status.RouterID = &router.Id
+	if !routerUpToDate(*router, groupID) {
+		_, err = r.OpenZro.Networks.Routers(*ozrp.Status.NetworkID).Update(ctx, router.Id, desiredRouter(groupID))
+		if err != nil {
+			logger.Error(erropenZroAPI, "error updating network router", "err", err)
+			ozrp.Status.Conditions = openzrov1.OZConditionFalse("APIError", fmt.Sprintf("error updating network router: %v", err))
+			return err
 		}
 	}
 
