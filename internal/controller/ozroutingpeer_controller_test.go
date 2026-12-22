@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -522,23 +523,26 @@ var _ = Describe("OZRoutingPeer Controller", func() {
 				})
 			})
 			When("Network Router exists", func() {
+				// networkRouters is what GET /api/networks/test/routers
+				// returns; tests may append routers owned by other peers.
+				var networkRouters []api.NetworkRouter
 				BeforeEach(func() {
 					ozroutingpeer.Status.RouterID = util.Ptr("test")
 					Expect(k8sClient.Status().Update(ctx, ozroutingpeer)).To(Succeed())
 
+					networkRouters = []api.NetworkRouter{
+						{
+							Id:         "test",
+							Enabled:    true,
+							Masquerade: true,
+							Metric:     9999,
+							PeerGroups: &[]string{"test"},
+						},
+					}
 					mux.HandleFunc("/api/networks/test/routers", func(w http.ResponseWriter, r *http.Request) {
 						defer GinkgoRecover()
 						if r.Method == http.MethodGet {
-							resp := []api.NetworkRouter{
-								{
-									Id:         "test",
-									Enabled:    true,
-									Masquerade: true,
-									Metric:     9999,
-									PeerGroups: &[]string{"test"},
-								},
-							}
-							bs, err := json.Marshal(resp)
+							bs, err := json.Marshal(networkRouters)
 							Expect(err).NotTo(HaveOccurred())
 							_, err = w.Write(bs)
 							Expect(err).NotTo(HaveOccurred())
@@ -1191,8 +1195,26 @@ var _ = Describe("OZRoutingPeer Controller", func() {
 					})
 					When("OZRoutingPeer is set for deletion", func() {
 						networkDeleted := false
+						routerDeleted := false
+						// apiResources is what GET /api/networks/test/resources
+						// returns: resources the management API still holds.
+						var apiResources []api.NetworkResource
 						BeforeEach(func() {
 							networkDeleted = false
+							routerDeleted = false
+							apiResources = nil
+							mux.HandleFunc("/api/networks/test/routers/test", func(w http.ResponseWriter, r *http.Request) {
+								defer GinkgoRecover()
+								Expect(r.Method).To(Equal(http.MethodDelete))
+								routerDeleted = true
+								_, err := w.Write([]byte(`{}`))
+								Expect(err).NotTo(HaveOccurred())
+							})
+							mux.HandleFunc("/api/networks/test/resources", func(w http.ResponseWriter, r *http.Request) {
+								defer GinkgoRecover()
+								Expect(r.Method).To(Equal(http.MethodGet))
+								writeJSONResponse(w, apiResources)
+							})
 							ozroutingpeer.Status.SetupKeyID = util.Ptr("skid")
 							Expect(k8sClient.Status().Update(ctx, ozroutingpeer)).To(Succeed())
 
@@ -1294,6 +1316,94 @@ var _ = Describe("OZRoutingPeer Controller", func() {
 							nbResource = &openzrov1.OZResource{}
 							err = k8sClient.Get(ctx, typeNamespacedName, nbResource)
 							Expect(errors.IsNotFound(err)).To(BeTrue())
+						})
+
+						// Regression tests for openzro-operator#53.
+						When("another routing peer still routes the network", func() {
+							BeforeEach(func() {
+								networkRouters = append(networkRouters, api.NetworkRouter{
+									Id:         "foreign",
+									Enabled:    true,
+									Masquerade: true,
+									Metric:     100,
+									PeerGroups: &[]string{"other-group"},
+								})
+								mux.HandleFunc("/api/networks/test/routers/foreign", func(w http.ResponseWriter, r *http.Request) {
+									defer GinkgoRecover()
+									Fail("must not touch another routing peer's router: " + r.Method)
+								})
+							})
+
+							It("should delete only its own router and keep the network and its OZResources", func() {
+								nbResource := &openzrov1.OZResource{
+									ObjectMeta: metav1.ObjectMeta{
+										Name:      typeNamespacedName.Name,
+										Namespace: typeNamespacedName.Namespace,
+									},
+									Spec: openzrov1.OZResourceSpec{
+										Name:      "test",
+										NetworkID: *ozroutingpeer.Status.NetworkID,
+										Address:   "test",
+										Groups:    []string{"grp"},
+									},
+								}
+								Expect(k8sClient.Create(ctx, nbResource)).To(Succeed())
+								DeferCleanup(func() {
+									Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, nbResource))).To(Succeed())
+								})
+
+								Expect(k8sClient.Delete(ctx, ozroutingpeer)).To(Succeed())
+								result, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
+									NamespacedName: typeNamespacedName,
+								})
+								Expect(err).NotTo(HaveOccurred())
+								Expect(result.RequeueAfter).To(BeZero())
+								Expect(routerDeleted).To(BeTrue())
+								Expect(networkDeleted).To(BeFalse())
+								Expect(k8sClient.Get(ctx, typeNamespacedName, &openzrov1.OZResource{})).To(Succeed())
+							})
+						})
+
+						It("should keep a network that still holds resources it does not manage", func() {
+							apiResources = []api.NetworkResource{{Id: "added-in-dashboard"}}
+
+							Expect(k8sClient.Delete(ctx, ozroutingpeer)).To(Succeed())
+							result, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
+								NamespacedName: typeNamespacedName,
+							})
+							Expect(err).NotTo(HaveOccurred())
+							Expect(result.RequeueAfter).To(BeZero())
+							Expect(networkDeleted).To(BeFalse())
+							Expect(routerDeleted).To(BeTrue())
+						})
+
+						It("should delete the network even when OZResources exist for other networks", func() {
+							otherResource := &openzrov1.OZResource{
+								ObjectMeta: metav1.ObjectMeta{
+									Name:      "other-network-resource",
+									Namespace: typeNamespacedName.Namespace,
+								},
+								Spec: openzrov1.OZResourceSpec{
+									Name:      "other",
+									NetworkID: "other-network",
+									Address:   "other",
+									Groups:    []string{"grp"},
+								},
+							}
+							Expect(k8sClient.Create(ctx, otherResource)).To(Succeed())
+							DeferCleanup(func() {
+								Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, otherResource))).To(Succeed())
+							})
+
+							Expect(k8sClient.Delete(ctx, ozroutingpeer)).To(Succeed())
+							_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
+								NamespacedName: typeNamespacedName,
+							})
+							Expect(err).NotTo(HaveOccurred())
+							Expect(networkDeleted).To(BeTrue())
+							Expect(k8sClient.Get(ctx, types.NamespacedName{
+								Name: otherResource.Name, Namespace: otherResource.Namespace,
+							}, &openzrov1.OZResource{})).To(Succeed())
 						})
 					})
 				})

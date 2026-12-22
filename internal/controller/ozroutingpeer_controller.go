@@ -697,34 +697,12 @@ func (r *OZRoutingPeerReconciler) handleDelete(ctx context.Context, req ctrl.Req
 	}
 
 	if ozrp.Status.NetworkID != nil {
-		nbResourceList := openzrov1.OZResourceList{}
-		err = r.Client.List(ctx, &nbResourceList)
-		if err != nil {
-			logger.Error(errKubernetesAPI, "error listing OZResource", "err", err)
+		groupID := ""
+		if nbGroup.Status.GroupID != nil {
+			groupID = *nbGroup.Status.GroupID
+		}
+		if err := r.cleanupNetwork(ctx, ozrp, groupID, logger); err != nil {
 			return ctrl.Result{}, err
-		}
-
-		for _, ozrs := range nbResourceList.Items {
-			if ozrs.Spec.NetworkID == *ozrp.Status.NetworkID {
-				logger.Info("Deleting OZResource", "namespace", ozrs.Namespace, "name", ozrs.Name)
-				err = r.Client.Delete(ctx, &ozrs)
-				if err != nil {
-					logger.Error(errKubernetesAPI, "error deleting OZResource", "err", err)
-					return ctrl.Result{}, err
-				}
-			}
-		}
-
-		if len(nbResourceList.Items) == 0 {
-			logger.Info("Deleting openZro Network", "id", *ozrp.Status.NetworkID)
-			err = r.OpenZro.Networks.Delete(ctx, *ozrp.Status.NetworkID)
-			if err != nil && !strings.Contains(err.Error(), "not found") {
-				logger.Error(erropenZroAPI, "error deleting Network", "err", err)
-				return ctrl.Result{}, err
-			}
-
-			ozrp.Status.NetworkID = nil
-			ozrp.Status.RouterID = nil
 		}
 	}
 
